@@ -4,13 +4,12 @@
 [Setup]
 AppId={{D3B2A1E5-8C9B-4D3A-9F1E-7C2B5A4D3E1F}
 AppName=Sekura Netweaver
-AppVersion=1.4.3
+AppVersion=1.4.4
 AppPublisher=SekuraGuard
 DefaultDirName={autopf}\Sekura Netweaver
 DefaultGroupName=Sekura Netweaver
 AllowNoIcons=yes
-; Admin required: DNS switching via netsh needs elevation.
-; The app itself also declares requiresAdministrator in its manifest.
+; Admin required: DNS switching via WMI and elevated process inspection require elevation.
 PrivilegesRequired=admin
 OutputDir=installer_output
 OutputBaseFilename=SekuraNetweaver_Setup

@@ -1,42 +1,58 @@
-using System; 
+using System;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
 namespace SekuraNetweaver;
 
-static class Program
+internal static class Program
 {
-    private static Mutex _mutex = null!;
+    private const string AppMutexName = "c0a8f8d0-1234-4567-89ab-cdef01234567";
+
+    /// <summary>
+    /// True when the process is running with elevated Administrator privileges.
+    /// </summary>
+    public static bool IsAdministrator { get; private set; }
 
     [STAThread]
-    static void Main()
+    private static void Main()
     {
-        const string appGuid = "c0a8f8d0-1234-4567-89ab-cdef01234567";
-        bool createdNew;
-
-        _mutex = new Mutex(true, appGuid, out createdNew);
-
+        using var mutex = new Mutex(initiallyOwned: true, AppMutexName, out bool createdNew);
         if (!createdNew)
-        {
-            // Already running
             return;
-        }
 
-        // Check if running as administrator
-        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
-        {
-            var principal = new System.Security.Principal.WindowsPrincipal(identity);
-            if (!principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
-            {
-                MessageBox.Show("SekuraNetweaver requires Administrator privileges to monitor processes via PowerShell.", "Permission Denied", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-        }
+        IsAdministrator = CheckIsAdministrator();
 
+        // ApplicationConfiguration.Initialize() configures visual styles,
+        // compatible text rendering, and High-DPI awareness for .NET 8 WinForms.
         ApplicationConfiguration.Initialize();
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new TrayApp());
 
+        if (!IsAdministrator)
+        {
+            MessageBox.Show(
+                "SekuraNetweaver can monitor many processes without Administrator privileges, " +
+                "but DNS switching and elevated process inspection will not be available.\n\n" +
+                "The app will continue in Limited Mode.",
+                "SekuraNetweaver — Limited Mode",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+
+        Application.Run(new TrayApp());
+        GC.KeepAlive(mutex);
+    }
+
+    private static bool CheckIsAdministrator()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(identity);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
     }
 }
-

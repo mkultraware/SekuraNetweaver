@@ -1,233 +1,341 @@
 using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Windows.Forms;
+using System.Windows.Forms.Integration;
 using SekuraNetweaver.Modules;
 using SekuraNetweaver.UI;
 
 namespace SekuraNetweaver;
 
+/// <summary>
+/// Application context owning the system tray icon, dynamic context menu,
+/// background process monitor, DNS switcher, and single-instance Settings window.
+/// </summary>
 public class TrayApp : ApplicationContext
 {
-    private readonly NotifyIcon _tray;
+    private readonly AppSettings _settings;
     private readonly DnsSwitcher _dns;
     private readonly WifiAuditor _wifi;
     private readonly ProcessMonitor _process;
-    private readonly System.Threading.SynchronizationContext? _syncContext;
+    private readonly Icon _appIcon;
+    private readonly NotifyIcon _tray;
+    private readonly ContextMenuStrip _menu;
+    private readonly SynchronizationContext? _syncContext;
 
+    private SettingsWindow? _settingsWindow;
     private string? _lastSuspiciousProcess;
 
     public TrayApp()
     {
-        _dns     = new DnsSwitcher();
-        _wifi    = new WifiAuditor();
-        _process = new ProcessMonitor();
+        _settings = AppSettings.Load();
+        _dns = new DnsSwitcher();
+        _wifi = new WifiAuditor();
+        _process = new ProcessMonitor
+        {
+            Enabled = _settings.MonitorEnabled,
+            NotificationMode = _settings.NotificationMode
+        };
+
+        _appIcon = LoadAppIcon();
+
+        // Single reusable menu prevents GDI handle leaks and refreshes live state on every right-click.
+        _menu = new ContextMenuStrip();
+        _menu.Opening += (_, _) => PopulateMenu();
+        PopulateMenu();
+
+        // Capturing SynchronizationContext after constructing ContextMenuStrip guarantees
+        // WindowsFormsSynchronizationContext is installed on this UI thread.
+        _syncContext = SynchronizationContext.Current;
 
         _tray = new NotifyIcon
         {
-            Icon    = new System.Drawing.Icon(GetIconPath()),
+            Icon = _appIcon,
             Visible = true,
-            Text    = "Sekura Netweaver"
+            Text = "SekuraNetweaver",
+            ContextMenuStrip = _menu
         };
+        _tray.DoubleClick += (_, _) => ShowSettings();
 
-        _tray.ContextMenuStrip = BuildMenu();
-        _syncContext = System.Threading.SynchronizationContext.Current;
-        _process.OnSuspiciousProcess += OnSuspiciousProcess;
+        _process.OnSuspiciousConnection += OnSuspiciousConnection;
         _process.Start();
     }
 
-    private string GetIconPath()
+    private static string? GetIconPath()
     {
         var candidates = new[]
         {
-            System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico"),
-            System.IO.Path.Combine(AppContext.BaseDirectory, "icon.ico"),
-            System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "icon.ico"),
+            Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico"),
+            Path.Combine(AppContext.BaseDirectory, "icon.ico"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "icon.ico"),
         };
-        return candidates.FirstOrDefault(System.IO.File.Exists) ?? "";
+        return candidates.FirstOrDefault(File.Exists);
     }
 
-    private ContextMenuStrip BuildMenu()
+    private static Icon LoadAppIcon()
     {
-        var menu = new ContextMenuStrip();
+        var path = GetIconPath();
+        if (!string.IsNullOrEmpty(path))
+        {
+            try { return new Icon(path); }
+            catch { /* Fall back to system application icon. */ }
+        }
+        return (Icon)SystemIcons.Application.Clone();
+    }
 
-        // --- WiFi status ---
+    private void PopulateMenu()
+    {
+        // Dispose removed items cleanly so repeated menu opens do not leak handles.
+        while (_menu.Items.Count > 0)
+        {
+            var old = _menu.Items[0];
+            _menu.Items.RemoveAt(0);
+            old.Dispose();
+        }
+
+        // --- Live Network Status ---
         var wifiStatus = _wifi.GetStatus();
-        var wifiItem   = new ToolStripMenuItem($"WiFi: {wifiStatus}") { Enabled = false };
-        menu.Items.Add(wifiItem);
-        menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(new ToolStripMenuItem($"Network: {wifiStatus}") { Enabled = false });
+        _menu.Items.Add(new ToolStripSeparator());
 
         // --- DNS ---
-        var dnsMenu = new ToolStripMenuItem("DNS");
+        var currentDns = _dns.RefreshCurrentProvider();
+        var dnsMenu = new ToolStripMenuItem($"DNS ({currentDns})");
         foreach (var provider in DnsSwitcher.Providers)
         {
-            var item     = new ToolStripMenuItem(provider.Key);
-            item.Click  += (s, e) => SwitchDns(provider.Key);
-            item.Checked = _dns.CurrentProvider == provider.Key;
+            var key = provider.Key;
+            var item = new ToolStripMenuItem(key)
+            {
+                Checked = string.Equals(currentDns, key, StringComparison.OrdinalIgnoreCase)
+            };
+            item.Click += (_, _) => SwitchDns(key);
             dnsMenu.DropDownItems.Add(item);
         }
-        menu.Items.Add(dnsMenu);
-        menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(dnsMenu);
+        _menu.Items.Add(new ToolStripSeparator());
 
         // --- Process Monitor Toggle ---
         var monitorLabel = _process.Enabled ? "Process Monitor: On" : "Process Monitor: Off";
         var monitorToggle = new ToolStripMenuItem(monitorLabel) { Checked = _process.Enabled };
-        monitorToggle.Click += (s, e) =>
+        monitorToggle.Click += (_, _) =>
         {
             _process.Enabled = !_process.Enabled;
-            monitorToggle.Text = _process.Enabled ? "Process Monitor: On" : "Process Monitor: Off";
-            monitorToggle.Checked = _process.Enabled;
+            _settings.MonitorEnabled = _process.Enabled;
+            _settings.Save();
+            _settingsWindow?.RefreshLiveState();
         };
-        menu.Items.Add(monitorToggle);
-        menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(monitorToggle);
+        _menu.Items.Add(new ToolStripSeparator());
 
-        // --- Whitelist ---
+        // --- Quick Whitelist & Files ---
         if (!string.IsNullOrEmpty(_lastSuspiciousProcess))
         {
-            var quickWhitelist = new ToolStripMenuItem($"Whitelist {_lastSuspiciousProcess}");
-            quickWhitelist.Click += (s, e) => 
+            var processToWhitelist = _lastSuspiciousProcess;
+            var quickWhitelist = new ToolStripMenuItem($"Whitelist {processToWhitelist}");
+            quickWhitelist.Click += (_, _) =>
             {
-                ProcessMonitor.AddToWhitelist(_lastSuspiciousProcess);
+                ProcessMonitor.AddToWhitelist(processToWhitelist);
                 _lastSuspiciousProcess = null;
-                _tray.ContextMenuStrip = BuildMenu(); // Refresh
+                _tray.ShowBalloonTip(2500, "SekuraNetweaver",
+                    $"Added '{processToWhitelist}' to your process whitelist.", ToolTipIcon.Info);
             };
-            menu.Items.Add(quickWhitelist);
+            _menu.Items.Add(quickWhitelist);
         }
 
         var whitelistItem = new ToolStripMenuItem("Edit Whitelist");
-        whitelistItem.Click += (s, e) => OpenWhitelist();
-        menu.Items.Add(whitelistItem);
+        whitelistItem.Click += (_, _) => OpenProcessWhitelist();
+        _menu.Items.Add(whitelistItem);
 
-        // --- Logs ---
         var logsItem = new ToolStripMenuItem("Open Logs");
-        logsItem.Click += (s, e) => OpenLogs();
-        menu.Items.Add(logsItem);
+        logsItem.Click += (_, _) => OpenLogs();
+        _menu.Items.Add(logsItem);
 
         var clearLogsItem = new ToolStripMenuItem("Clear Logs");
-        clearLogsItem.Click += (s, e) => ClearLogs();
-        menu.Items.Add(clearLogsItem);
+        clearLogsItem.Click += (_, _) => ClearLogs();
+        _menu.Items.Add(clearLogsItem);
 
-        menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(new ToolStripSeparator());
 
-        // --- About ---
-        var aboutItem = new ToolStripMenuItem("About");
-        aboutItem.Click += (s, e) => ShowAbout();
-        menu.Items.Add(aboutItem);
+        // --- Settings ---
+        var settingsItem = new ToolStripMenuItem("Settings");
+        settingsItem.Click += (_, _) => ShowSettings();
+        _menu.Items.Add(settingsItem);
 
         // --- Quit ---
-        var quit   = new ToolStripMenuItem("Quit");
-        quit.Click += (s, e) => ExitApp();
-        menu.Items.Add(quit);
-
-        return menu;
+        var quitItem = new ToolStripMenuItem("Quit");
+        quitItem.Click += (_, _) => ExitApp();
+        _menu.Items.Add(quitItem);
     }
 
     private void SwitchDns(string providerName)
     {
-        _dns.SwitchTo(providerName);
-        _tray.ContextMenuStrip = BuildMenu();
-        _tray.ShowBalloonTip(3000, "SekuraNetweaver", $"DNS switched to {providerName}", ToolTipIcon.Info);
+        bool ok = _dns.SwitchTo(providerName);
+        _settingsWindow?.RefreshLiveState();
+
+        if (ok)
+        {
+            _tray.ShowBalloonTip(3000, "SekuraNetweaver", $"DNS switched to {providerName}.", ToolTipIcon.Info);
+        }
+        else
+        {
+            _tray.ShowBalloonTip(6000, "SekuraNetweaver",
+                $"Could not switch DNS to {providerName}. Check administrator privileges and active adapters.",
+                ToolTipIcon.Warning);
+        }
     }
 
-    private void OnSuspiciousProcess(string processName, string remoteIp, string hostName, bool isUdp, int localPort, string publisher)
+    private void OnSuspiciousConnection(SuspiciousConnectionEvent alert)
     {
-        _lastSuspiciousProcess = processName;
-        
-        // Update menu immediately if user right-clicks after notification
-        _syncContext?.Post(_ => {
-            _tray.ContextMenuStrip = BuildMenu();
-        }, null);
- 
-        string displayHost = string.IsNullOrEmpty(hostName) ? remoteIp : $"{hostName} ({remoteIp})";
-        string protocol = isUdp ? "UDP" : "TCP";
-        string portInfo = localPort > 0 ? $" on {protocol} port {localPort}" : "";
-        string publisherInfo = !string.IsNullOrEmpty(publisher) ? $"\n\nPublisher: {publisher}" : "\n\nPublisher: Unknown (Not Signed)";
- 
+        if (_syncContext != null)
+            _syncContext.Post(_ => PresentSuspicious(alert), null);
+        else
+            PresentSuspicious(alert);
+    }
+
+    private void PresentSuspicious(SuspiciousConnectionEvent alert)
+    {
+        _lastSuspiciousProcess = alert.ProcessName;
+
+        if (!alert.ShouldNotify)
+            return;
+
+        string displayHost = string.IsNullOrEmpty(alert.HostName)
+            ? alert.RemoteIp
+            : $"{alert.HostName} ({alert.RemoteIp})";
+
+        string portInfo = alert.RemotePort > 0 ? $" on TCP port {alert.RemotePort}" : string.Empty;
+
+        string publisherInfo;
+        if (alert.IsSignatureValid && !string.IsNullOrEmpty(alert.Publisher))
+            publisherInfo = $"\n\nPublisher: {alert.Publisher} (Verified)";
+        else if (!string.IsNullOrEmpty(alert.Publisher))
+            publisherInfo = $"\n\nPublisher: {alert.Publisher} (Unverified Signature)";
+        else
+            publisherInfo = "\n\nPublisher: Unknown (Not Signed)";
+
         _tray.ShowBalloonTip(
             5000,
-            "⚠️ Suspicious Connection",
-            $"{processName} attempted an untrusted connection to {displayHost}{portInfo}.{publisherInfo}\n\nSekura Netweaver has logged this activity for your review.",
-            ToolTipIcon.Warning
-        );
+            "Untrusted Connection",
+            $"{alert.ProcessName} connected to {displayHost}{portInfo}.{publisherInfo}\n\nLogged for review. Right-click the tray icon to whitelist.",
+            ToolTipIcon.Warning);
     }
 
     private void OpenLogs()
     {
-        string appDataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SekuraNetweaver");
-        string logPath = Path.Combine(appDataPath, "alerts.log");
+        Directory.CreateDirectory(AppSettings.DataDirectory);
+        if (!File.Exists(ProcessMonitor.LogPath))
+            File.Create(ProcessMonitor.LogPath).Dispose();
 
-        if (!Directory.Exists(appDataPath))
-            Directory.CreateDirectory(appDataPath);
-
-        if (!File.Exists(logPath))
-            File.Create(logPath).Dispose();
-
-        try {
-            Process.Start(new ProcessStartInfo("notepad.exe", logPath) { UseShellExecute = true });
-        } catch {
-            // Fallback
-        }
+        OpenInNotepad(ProcessMonitor.LogPath);
     }
 
     private void ClearLogs()
     {
-        string appDataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SekuraNetweaver");
-        string logPath = Path.Combine(appDataPath, "alerts.log");
-
         var result = MessageBox.Show(
-            "Are you sure you want to clear logs? You won't be able to retrieve them.",
-            "Confirm Clear",
+            "Clear all recorded alerts from alerts.log? This cannot be undone.",
+            "Clear Logs",
             MessageBoxButtons.YesNo,
-            MessageBoxIcon.Question
-        );
+            MessageBoxIcon.Question);
 
-        if (result == DialogResult.Yes)
+        if (result != DialogResult.Yes) return;
+
+        try
         {
-            try
-            {
-                File.WriteAllText(logPath, string.Empty);
-                _tray.ShowBalloonTip(2000, "SekuraNetweaver", "Logs cleared successfully.", ToolTipIcon.Info);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show($"Error clearing logs: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
+            Directory.CreateDirectory(AppSettings.DataDirectory);
+            File.WriteAllText(ProcessMonitor.LogPath, string.Empty);
+            _tray.ShowBalloonTip(2000, "SekuraNetweaver", "Logs cleared.", ToolTipIcon.Info);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Could not clear logs: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
-    private void OpenWhitelist()
+    private void OpenProcessWhitelist()
     {
-        string appDataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SekuraNetweaver");
-        string whitelistPath = Path.Combine(appDataPath, "user-whitelist.txt");
+        Directory.CreateDirectory(AppSettings.DataDirectory);
+        if (!File.Exists(ProcessMonitor.WhitelistPath))
+        {
+            File.WriteAllText(
+                ProcessMonitor.WhitelistPath,
+                "# Process names to whitelist, one per line (with or without .exe)\r\n# Example: myapp\r\n");
+        }
 
-        if (!Directory.Exists(appDataPath))
-            Directory.CreateDirectory(appDataPath);
+        OpenInNotepad(ProcessMonitor.WhitelistPath);
+    }
 
-        if (!File.Exists(whitelistPath))
-            File.WriteAllText(whitelistPath, "# Add process names to whitelist, one per line\r\n# Example: browser.exe\r\n");
+    private void OpenDomainWhitelist()
+    {
+        Directory.CreateDirectory(AppSettings.DataDirectory);
+        if (!File.Exists(ProcessMonitor.DomainWhitelistPath))
+        {
+            File.WriteAllText(
+                ProcessMonitor.DomainWhitelistPath,
+                "# Trusted domains or IPs, one per line (subdomains match automatically)\r\n# Example: example.com\r\n");
+        }
 
-        try {
-            Process.Start(new ProcessStartInfo("notepad.exe", whitelistPath) { UseShellExecute = true });
-        } catch {
-            // Fallback
+        OpenInNotepad(ProcessMonitor.DomainWhitelistPath);
+    }
+
+    private static void OpenInNotepad(string filePath)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("notepad.exe", $"\"{filePath}\"") { UseShellExecute = true });
+        }
+        catch
+        {
+            // Ignore editor launch failures.
         }
     }
 
-    private void ShowAbout()
+    private void ShowSettings()
     {
-        using (var about = new AboutForm())
+        if (_settingsWindow != null)
         {
-            about.ShowDialog();
+            _settingsWindow.RefreshLiveState();
+            if (_settingsWindow.WindowState == System.Windows.WindowState.Minimized)
+                _settingsWindow.WindowState = System.Windows.WindowState.Normal;
+            _settingsWindow.Activate();
+            return;
         }
+
+        _settingsWindow = new SettingsWindow(
+            settings: _settings,
+            dns: _dns,
+            wifi: _wifi,
+            monitor: _process,
+            appIcon: _appIcon,
+            onOpenProcessWhitelist: OpenProcessWhitelist,
+            onOpenDomainWhitelist: OpenDomainWhitelist,
+            onOpenLogs: OpenLogs,
+            onClearLogs: ClearLogs,
+            onStateChanged: () => { /* Tray menu refreshes dynamically on Opening. */ });
+
+        // Enable full keyboard routing for a modeless WPF Window hosted inside WinForms.
+        ElementHost.EnableModelessKeyboardInterop(_settingsWindow);
+        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+        _settingsWindow.Show();
     }
 
     private void ExitApp()
     {
         _process.Stop();
+
+        if (_settingsWindow != null)
+        {
+            _settingsWindow.Close();
+            _settingsWindow = null;
+        }
+
         _tray.Visible = false;
-        Application.Exit();
+        _tray.Dispose();
+        _menu.Dispose();
+        _appIcon.Dispose();
+
+        ExitThread();
     }
 }
-
-

@@ -4,16 +4,19 @@
     <AssemblyName>SekuraNetweaver</AssemblyName>
     <RootNamespace>SekuraNetweaver</RootNamespace>
     <OutputType>WinExe</OutputType>
-<TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
-    <AssemblyVersion>1.4.3</AssemblyVersion>
-    <FileVersion>1.4.3</FileVersion>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <AssemblyVersion>1.4.4</AssemblyVersion>
+    <FileVersion>1.4.4</FileVersion>
+    <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="ManagedNativeWifi" Version="*" />
+    <PackageReference Include="ManagedNativeWifi" Version="3.1.0" />
     <PackageReference Include="System.Management" Version="10.0.5" />
   </ItemGroup>
 
